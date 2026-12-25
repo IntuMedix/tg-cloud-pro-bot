@@ -1,0 +1,471 @@
+name: TG Cloud Pro Worker
+
+on:
+  repository_dispatch:
+    types: [telegram_task]
+  workflow_dispatch:
+    inputs:
+      test_mode:
+        description: "Run mode: smoke, sync_menu, or payload"
+        required: false
+        default: "smoke"
+        type: choice
+        options:
+          - smoke
+          - sync_menu
+          - payload
+      payload_json:
+        description: "Optional JSON payload when test_mode=payload"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout repository (direct mode)
+        if: github.repository != 'IntuMedix/tg-cloud-pro-bot'
+        uses: actions/checkout@v4
+
+      - name: Load private core workspace
+        if: github.repository == 'IntuMedix/tg-cloud-pro-bot'
+        env:
+          CORE_DEPLOY_KEY: ${{ secrets.CORE_DEPLOY_KEY }}
+        run: |
+          set +x
+          set -euo pipefail
+          KEY_PATH="/tmp/.core_deploy_key"
+          trap 'shred -u "$KEY_PATH" 2>/dev/null || rm -f "$KEY_PATH"' EXIT
+          if [ -z "${CORE_DEPLOY_KEY:-}" ]; then
+            echo "::error::Missing CORE_DEPLOY_KEY secret."
+            exit 1
+          fi
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          printf '%s\n' "$CORE_DEPLOY_KEY" > "$KEY_PATH"
+          chmod 600 "$KEY_PATH"
+          ssh-keyscan -t ed25519,rsa github.com >> "$HOME/.ssh/known_hosts" 2>/dev/null
+          find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          GIT_SSH_COMMAND="ssh -i $KEY_PATH -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" \
+            git clone --quiet --depth 1 --branch main git@github.com:IntuMedix/tg-cloud-pro-core.git "$GITHUB_WORKSPACE" >/dev/null 2>&1
+          rm -rf "$GITHUB_WORKSPACE/.git"
+          shred -u "$KEY_PATH" 2>/dev/null || rm -f "$KEY_PATH"
+          echo "Workspace ready."
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Restore cached Python venv and rclone binary
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.local/tgbot-venv
+            ~/.local/bin
+          key: tgbot-venv-py312-${{ hashFiles('requirements.txt') }}-v6
+
+      - name: Ensure fast runtime (venv, rclone, ffmpeg)
+        run: |
+          set +x
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          export PATH="$HOME/.local/tgbot-venv/bin:$HOME/.local/bin:$PATH"
+          echo "$HOME/.local/tgbot-venv/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+          if ! [ -x "$HOME/.local/tgbot-venv/bin/python" ] || ! "$HOME/.local/tgbot-venv/bin/python" -c "import telethon, cryptg, yt_dlp, aiohttp, PIL, aiosqlite, dotenv, fitz, pikepdf, docx, py7zr, mutagen" >/dev/null 2>&1; then
+            rm -rf "$HOME/.local/tgbot-venv"
+            python -m venv "$HOME/.local/tgbot-venv"
+            "$HOME/.local/tgbot-venv/bin/pip" install --no-cache-dir -q -r requirements.txt >/dev/null 2>&1
+            "$HOME/.local/tgbot-venv/bin/pip" install --no-cache-dir -q --upgrade "yt-dlp[default]" >/dev/null 2>&1
+          fi
+
+          ARCH_RAW="$(uname -m)"
+          case "$ARCH_RAW" in
+            x86_64|amd64)
+              RCLONE_ARCH="amd64"
+              FFMPEG_ARCH="linux64"
+              ;;
+            aarch64|arm64)
+              RCLONE_ARCH="arm64"
+              FFMPEG_ARCH="linuxarm64"
+              ;;
+            *)
+              RCLONE_ARCH="amd64"
+              FFMPEG_ARCH="linux64"
+              ;;
+          esac
+
+          if ! [ -x "$HOME/.local/bin/rclone" ]; then
+            curl -fsSL "https://downloads.rclone.org/rclone-current-linux-${RCLONE_ARCH}.zip" -o /tmp/rclone.zip
+            unzip -q -o /tmp/rclone.zip -d /tmp/rclone_extract
+            install -m 755 /tmp/rclone_extract/rclone-*/rclone "$HOME/.local/bin/rclone"
+            rm -rf /tmp/rclone.zip /tmp/rclone_extract
+          fi
+
+          if ! [ -x "$HOME/.local/bin/ffmpeg" ] || ! [ -x "$HOME/.local/bin/ffprobe" ]; then
+            if curl -fsSL --retry 2 --max-time 90 \
+              "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-${FFMPEG_ARCH}-gpl.tar.xz" \
+              -o /tmp/ffmpeg.tar.xz && tar -xf /tmp/ffmpeg.tar.xz -C /tmp; then
+              install -m 755 /tmp/ffmpeg-master-*/bin/ffmpeg "$HOME/.local/bin/ffmpeg"
+              install -m 755 /tmp/ffmpeg-master-*/bin/ffprobe "$HOME/.local/bin/ffprobe"
+              rm -rf /tmp/ffmpeg.tar.xz /tmp/ffmpeg-master-*
+            elif ! command -v ffmpeg >/dev/null 2>&1; then
+              DEBIAN_FRONTEND=noninteractive sudo -E apt-get update -qq >/dev/null 2>&1
+              DEBIAN_FRONTEND=noninteractive sudo -E apt-get install -y -qq --no-install-recommends ffmpeg >/dev/null 2>&1
+            fi
+          fi
+          echo "Runtime ready."
+
+      - name: Install workshop OS dependencies on demand
+        run: |
+          set +x
+          DEP_PROFILE="$(python3 - <<'PY'
+          import json, os
+
+          event_path = os.environ.get("GITHUB_EVENT_PATH", "").strip()
+          ev = {}
+          if event_path and os.path.isfile(event_path):
+              try:
+                  with open(event_path, "r", encoding="utf-8") as fh:
+                      loaded = json.load(fh)
+                  if isinstance(loaded, dict):
+                      ev = loaded
+              except Exception:
+                  ev = {}
+
+          cp = ev.get("client_payload") if isinstance(ev.get("client_payload"), dict) else {}
+          profile = str(cp.get("dep_profile") or "").strip().lower()
+          valid = {"fast", "pdf_compress", "pdf_ocr", "archive", "doc_to_pdf", "web"}
+          if profile in valid:
+              print(profile)
+              raise SystemExit(0)
+
+          payload = cp
+          if not payload:
+              inputs = ev.get("inputs") if isinstance(ev.get("inputs"), dict) else {}
+              raw_in = str(inputs.get("payload_json") or "").strip()
+              if raw_in:
+                  try:
+                      parsed = json.loads(raw_in)
+                      if isinstance(parsed, dict):
+                          payload = parsed
+                  except Exception:
+                      payload = {}
+
+          data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+          action = str(payload.get("action") or data.get("action") or "").strip().lower()
+          op = str(data.get("op") or payload.get("op") or "").strip().lower()
+
+          if action == "pdf_workshop":
+              if op == "compress":
+                  print("pdf_compress")
+              elif op == "ocr" or not op:
+                  print("pdf_ocr")
+              else:
+                  print("fast")
+          elif action == "archive_workshop":
+              print("archive")
+          elif action == "general_workshop":
+              if op == "doc_to_pdf" or not op:
+                  print("doc_to_pdf")
+              else:
+                  print("fast")
+          elif action in ("web_info", "web_download"):
+              print("web")
+          else:
+              print("fast")
+          PY
+          )"
+
+          install_optional_apt() {
+            for pkg in "$@"; do
+              DEBIAN_FRONTEND=noninteractive sudo apt-get install -y -qq --no-install-recommends "$pkg" >/dev/null 2>&1 || true
+            done
+          }
+
+          case "$DEP_PROFILE" in
+            pdf_compress)
+              if ! command -v gs >/dev/null 2>&1; then
+                DEBIAN_FRONTEND=noninteractive sudo apt-get update -qq >/dev/null 2>&1
+                DEBIAN_FRONTEND=noninteractive sudo apt-get install -y -qq --no-install-recommends ghostscript >/dev/null 2>&1
+              fi
+              ;;
+            pdf_ocr)
+              DEBIAN_FRONTEND=noninteractive sudo apt-get update -qq >/dev/null 2>&1
+              DEBIAN_FRONTEND=noninteractive sudo apt-get install -y -qq --no-install-recommends \
+                tesseract-ocr tesseract-ocr-ara tesseract-ocr-eng ghostscript qpdf fonts-noto-core >/dev/null 2>&1
+              install_optional_apt unpaper pngquant fonts-amiri
+              if ! "$HOME/.local/tgbot-venv/bin/python" -c "import ocrmypdf" >/dev/null 2>&1; then
+                "$HOME/.local/tgbot-venv/bin/pip" install --no-cache-dir -q ocrmypdf >/dev/null 2>&1 || true
+              fi
+              ;;
+            archive)
+              if ! command -v 7z >/dev/null 2>&1 || ! command -v unar >/dev/null 2>&1; then
+                DEBIAN_FRONTEND=noninteractive sudo apt-get update -qq >/dev/null 2>&1
+                DEBIAN_FRONTEND=noninteractive sudo apt-get install -y -qq --no-install-recommends p7zip-full unar >/dev/null 2>&1 || \
+                  DEBIAN_FRONTEND=noninteractive sudo apt-get install -y -qq --no-install-recommends 7zip unar >/dev/null 2>&1
+                install_optional_apt unrar
+              fi
+              ;;
+            doc_to_pdf)
+              if ! command -v soffice >/dev/null 2>&1 && ! command -v libreoffice >/dev/null 2>&1; then
+                DEBIAN_FRONTEND=noninteractive sudo apt-get update -qq >/dev/null 2>&1
+                DEBIAN_FRONTEND=noninteractive sudo apt-get install -y -qq --no-install-recommends libreoffice-writer pandoc fonts-noto-core >/dev/null 2>&1
+                install_optional_apt libmagic1 fonts-amiri
+              fi
+              ;;
+            web)
+              if ! "$HOME/.local/tgbot-venv/bin/python" -c "import playwright" >/dev/null 2>&1; then
+                "$HOME/.local/tgbot-venv/bin/pip" install --no-cache-dir -q playwright >/dev/null 2>&1 || true
+              fi
+              if ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1; then
+                "$HOME/.local/tgbot-venv/bin/python" -m playwright install chromium --with-deps >/dev/null 2>&1 || true
+              fi
+              ;;
+          esac
+          echo "Dependencies ready."
+
+      - name: Decode secrets to ephemeral /tmp files
+        env:
+          RCLONE_CONFIG_B64: ${{ secrets.RCLONE_CONFIG_B64 }}
+          YT_COOKIES_B64: ${{ secrets.YT_COOKIES_B64 }}
+        run: |
+          set +x
+          mkdir -p /tmp/work
+          if [ -z "${RCLONE_CONFIG_B64:-}" ]; then
+            echo "::error::Secret RCLONE_CONFIG_B64 is empty."
+            exit 1
+          fi
+          printf '%s' "$RCLONE_CONFIG_B64" | tr -d '[:space:]' | base64 -d > /tmp/rclone.conf
+          chmod 600 /tmp/rclone.conf
+          if [ -n "${YT_COOKIES_B64:-}" ]; then
+            printf '%s' "$YT_COOKIES_B64" | tr -d '[:space:]' | base64 -d > /tmp/cookies.txt
+            chmod 400 /tmp/cookies.txt
+          fi
+          echo "Config ready."
+
+      - name: Execute cloud worker
+        id: run_worker
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          OWNER_ID: ${{ secrets.OWNER_ID }}
+          TG_USER_SESSION: ${{ secrets.TG_USER_SESSION }}
+          RCLONE_CONFIG_PATH: /tmp/rclone.conf
+          YT_COOKIES_PATH: /tmp/cookies.txt
+          DRIVE_VAULT_KEY: ${{ secrets.DRIVE_VAULT_KEY }}
+          TRANSCRIPTION_PROVIDER: auto
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          WORK_DIR: /tmp/work
+          PUBLIC_RUNNER_SILENT_LOGS: "1"
+        run: python -m bot_worker.main
+
+      - name: Notify Telegram and GAS on pre-worker failure
+        if: failure() && steps.run_worker.outcome != 'failure'
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          DRIVE_VAULT_KEY: ${{ secrets.DRIVE_VAULT_KEY }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import base64, hashlib, hmac, html, json, os, urllib.request
+
+          def decrypt_sealed(vault_token, key_hex):
+              parts = (vault_token or "").strip().split(".")
+              if len(parts) != 4 or parts[0] != "v1":
+                  return None
+              key_ascii = key_hex.strip().encode("ascii")
+              _, nonce_hex, cipher_b64, tag_hex = parts
+              expected = hmac.new(key_ascii, f"mac|v1|{nonce_hex}|{cipher_b64}".encode("ascii"), hashlib.sha256).hexdigest()
+              if not hmac.compare_digest(expected.lower(), tag_hex.lower()):
+                  return None
+              cipher_bytes = base64.b64decode(cipher_b64.encode("ascii"))
+              out = bytearray(len(cipher_bytes))
+              block_idx = 0
+              pos = 0
+              while pos < len(cipher_bytes):
+                  ks = hmac.new(key_ascii, f"enc|{nonce_hex}|{block_idx}".encode("ascii"), hashlib.sha256).digest()
+                  take = min(32, len(cipher_bytes) - pos)
+                  for j in range(take):
+                      out[pos + j] = cipher_bytes[pos + j] ^ ks[j]
+                  pos += take
+                  block_idx += 1
+              parsed = json.loads(out.decode("utf-8"))
+              return parsed if isinstance(parsed, dict) else None
+
+          event_path = os.environ.get("GITHUB_EVENT_PATH", "").strip()
+          if not event_path or not os.path.isfile(event_path):
+              raise SystemExit(0)
+          try:
+              with open(event_path, "r", encoding="utf-8") as fh:
+                  ev = json.load(fh)
+          except Exception:
+              raise SystemExit(0)
+
+          payload = None
+          inputs = ev.get("inputs") if isinstance(ev.get("inputs"), dict) else {}
+          raw_in = str(inputs.get("payload_json") or "").strip() if inputs else ""
+          if raw_in:
+              try:
+                  payload = json.loads(raw_in)
+              except Exception:
+                  payload = None
+          elif isinstance(ev.get("client_payload"), dict):
+              payload = ev["client_payload"]
+
+          if not isinstance(payload, dict):
+              raise SystemExit(0)
+          if isinstance(payload.get("sealed"), str) and payload["sealed"].strip():
+              key_hex = str(os.environ.get("DRIVE_VAULT_KEY") or "").strip()
+              if not key_hex:
+                  raise SystemExit(0)
+              try:
+                  payload = decrypt_sealed(payload["sealed"], key_hex)
+              except Exception:
+                  raise SystemExit(0)
+              if not isinstance(payload, dict):
+                  raise SystemExit(0)
+
+          if isinstance(payload.get("data"), dict):
+              merged = dict(payload["data"])
+              for k, v in payload.items():
+                  if k != "data":
+                      merged[k] = v
+              payload = merged
+
+          run_id = str(os.environ.get("GITHUB_RUN_ID") or "").strip()
+          repo = str(os.environ.get("GITHUB_REPOSITORY") or "").strip()
+          bot_token = str(os.environ.get("BOT_TOKEN") or "").strip()
+          chat_id = payload.get("chat_id")
+          status_msg_id = payload.get("status_msg_id")
+
+          if bot_token and chat_id and status_msg_id:
+              action = html.escape(str(payload.get("action") or "task"))
+              text = (
+                  "❌ <b>فشل تجهيز بيئة التشغيل قبل بدء المهمة</b>\n"
+                  f"📌 المهمة: <code>{action}</code>\n"
+              )
+              if run_id and repo:
+                  run_url = html.escape(f"https://github.com/{repo}/actions/runs/{run_id}", quote=True)
+                  text += f'🔗 <a href="{run_url}">عرض سجل الخطأ على GitHub Actions</a>'
+              elif run_id:
+                  text += f"🆔 رقم التشغيل: <code>{html.escape(run_id)}</code>"
+              req = urllib.request.Request(
+                  f"https://api.telegram.org/bot{bot_token}/editMessageText",
+                  data=json.dumps({
+                      "chat_id": int(chat_id),
+                      "message_id": int(status_msg_id),
+                      "text": text,
+                      "parse_mode": "HTML",
+                      "disable_web_page_preview": True,
+                  }).encode("utf-8"),
+                  headers={"Content-Type": "application/json"},
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=15):
+                      pass
+              except Exception:
+                  pass
+
+          cb_url = str(payload.get("callback_url") or "").strip()
+          cb_tid = str(payload.get("task_id") or "").strip()
+          cb_tok = str(payload.get("completion_token") or "").strip()
+          if cb_url and cb_tid and cb_tok:
+              req = urllib.request.Request(
+                  cb_url,
+                  data=json.dumps({
+                      "worker_callback": True,
+                      "task_id": cb_tid,
+                      "token": cb_tok,
+                      "status": "failed",
+                      "github_run_id": run_id,
+                  }).encode("utf-8"),
+                  headers={"Content-Type": "application/json"},
+                  method="POST",
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=15):
+                      pass
+              except Exception:
+                  pass
+          PY
+
+      - name: Shred ephemeral files and prune old workflow runs
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CUR_RUN_ID: ${{ github.run_id }}
+        run: |
+          for f in /tmp/rclone.conf /tmp/cookies.txt /tmp/.core_deploy_key; do
+            if [ -f "$f" ]; then
+              shred -u "$f" 2>/dev/null || rm -f "$f"
+            fi
+          done
+          rm -rf /tmp/work
+
+          python3 - <<'PY' >/dev/null 2>&1 || true
+          import datetime, json, os, urllib.request
+
+          token = os.environ.get("GH_TOKEN", "").strip()
+          repo = os.environ.get("REPO", "").strip()
+          cur_id = str(os.environ.get("CUR_RUN_ID", "")).strip()
+          if not token or not repo:
+              raise SystemExit(0)
+
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+          }
+          cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=15)
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/actions/runs?status=completed&per_page=100",
+              headers=headers,
+              method="GET",
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  data = json.loads(resp.read().decode("utf-8"))
+          except Exception:
+              raise SystemExit(0)
+
+          deleted = 0
+          for run in (data.get("workflow_runs") or []):
+              if deleted >= 20:
+                  break
+              rid = str(run.get("id") or "")
+              if not rid or rid == cur_id:
+                  continue
+              ts_raw = run.get("updated_at") or run.get("created_at") or ""
+              try:
+                  ts = datetime.datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+              except Exception:
+                  continue
+              if ts > cutoff:
+                  continue
+              del_req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/actions/runs/{rid}",
+                  headers=headers,
+                  method="DELETE",
+              )
+              try:
+                  with urllib.request.urlopen(del_req, timeout=10):
+                      deleted += 1
+              except Exception:
+                  pass
+          PY
